@@ -8,6 +8,7 @@
 #ifndef VALKEYSEARCH_SRC_INDEXES_INDEX_BASE_H
 #define VALKEYSEARCH_SRC_INDEXES_INDEX_BASE_H
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
 
@@ -33,17 +34,27 @@ class TextIterator;
 }  // namespace valkey_search::indexes::text
 
 namespace valkey_search::indexes {
-enum class IndexerType { kHNSW, kFlat, kNumeric, kTag, kVector, kNone, kText };
+enum class IndexerType {
+  kHNSW,
+  kFlat,
+  kNumeric,
+  kTag,
+  kVector,
+  kNone,
+  kText,
+  kSparse
+};
 
 inline bool IsVectorIndex(IndexerType type) {
   return type == IndexerType::kVector || type == IndexerType::kHNSW ||
          type == IndexerType::kFlat;
 }
 
+// Checks the normalized schema field type; dense algorithms use kVector.
 inline void AssertValidIndexerType(IndexerType type) {
   CHECK(type == IndexerType::kTag || type == IndexerType::kText ||
         type == IndexerType::kNone || type == IndexerType::kNumeric ||
-        type == IndexerType::kVector)
+        type == IndexerType::kVector || type == IndexerType::kSparse)
       << "Unexpected indexer type: " << static_cast<int>(type);
 }
 
@@ -71,7 +82,8 @@ const absl::NoDestructor<absl::flat_hash_map<absl::string_view, IndexerType>>
     kIndexerTypeByStr({{"VECTOR", IndexerType::kVector},
                        {"TAG", IndexerType::kTag},
                        {"NUMERIC", IndexerType::kNumeric},
-                       {"TEXT", IndexerType::kText}});
+                       {"TEXT", IndexerType::kText},
+                       {"SPARSE", IndexerType::kSparse}});
 
 class IndexBase {
  public:
@@ -115,8 +127,19 @@ class IndexBase {
 
   virtual void OnSwapDB(int new_db_num) {}
 
+  // MigrateSome() must run in the schema's write phase. It moves up to `n`
+  // entries in one table, so each old table is freed as soon as it can be.
+  virtual bool NeedsMigration() const { return false; }
+  virtual void MigrateSome(size_t n) {}
+  // Lets the owning schema queue this index for migration at most once.
+  bool MarkMigrationRequested() {
+    return !migration_requested_.load() && !migration_requested_.exchange(true);
+  }
+  void ClearMigrationRequested() { migration_requested_.store(false); }
+
  private:
   IndexerType indexer_type_{IndexerType::kNone};
+  std::atomic<bool> migration_requested_{false};
 };
 
 inline bool IsVectorIndex(const IndexBase &index) {

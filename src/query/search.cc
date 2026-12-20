@@ -38,6 +38,7 @@
 #include "src/indexes/index_base.h"
 #include "src/indexes/numeric.h"
 #include "src/indexes/scoring/scorer.h"
+#include "src/indexes/sparse.h"
 #include "src/indexes/tag.h"
 #include "src/indexes/text.h"
 #include "src/indexes/text/fuzzy.h"
@@ -382,8 +383,8 @@ bool MayExecuteVectorRange(const Predicate *predicate, bool negate) {
 }
 
 struct PrimaryFilterEstimate {
-  size_t size;
-  bool executes_vector_range;
+  size_t size{0};
+  bool executes_vector_range{false};
   // An HNSW walk's cost follows the matches it finds, so a probe capped at a
   // sibling's size stays cheap. A FLAT scan visits every vector regardless,
   // which already costs more than checking that sibling's candidates.
@@ -814,21 +815,11 @@ void EvaluatePrefilteredKeys(
     auto iterator = fetcher->Begin();
     while (!iterator->Done()) {
       const auto &key = **iterator;
-      // 1. Skip if already processed (only if dedup is needed)
-      if (needs_dedup && result_keys.contains(key->Str().data())) {
-        iterator->Next();
-        continue;
-      }
-      // 2. Skip keys not in the INKEYS set (when specified).
-      if (parameters.inkeys.has_value() &&
-          !parameters.inkeys->contains(key->Str())) {
-        iterator->Next();
-        continue;
-      }
-      bool matched = true;
-      if (requires_prefilter_evaluation) {
+      bool matched =
+          (!needs_dedup || !result_keys.contains(key->Str().data())) &&
+          (!parameters.inkeys || parameters.inkeys->contains(key->Str()));
+      if (matched && requires_prefilter_evaluation) {
         BACKGROUND_PAUSEPOINT("search_prefilter_eval");
-        // 3. Evaluate predicate
         matched = key_evaluator.Evaluate(
             *parameters.filter_parse_results.root_predicate, key);
       }
@@ -842,6 +833,8 @@ void EvaluatePrefilteredKeys(
           return;
         }
       }
+      // Preserve the first partial result and poll even for duplicates and
+      // keys excluded by INKEYS.
       iterator->Next();
       if (parameters.cancellation_token.IsCancelled()) {
         return;
@@ -985,6 +978,8 @@ bool KnnPrefillNeedsSortKey(const SearchParameters &parameters) {
 
 }  // namespace
 
+// Adds requested attributes available in the indexes; leaves sparse blobs and
+// other uncached content for the main-thread HASH/JSON fetch.
 absl::StatusOr<std::vector<indexes::Neighbor>> MaybeAddIndexedContent(
     absl::StatusOr<std::vector<indexes::Neighbor>> results,
     const SearchParameters &parameters) {
@@ -1062,6 +1057,7 @@ absl::StatusOr<std::vector<indexes::Neighbor>> MaybeAddIndexedContent(
       continue;
     }
     neighbor.attribute_contents = RecordsMap();
+    neighbor.content_from_index = true;
     bool any_value_missing = false;
     for (auto &attribute_info : attributes) {
       vmsdk::UniqueValkeyString attribute_value = nullptr;
@@ -1127,6 +1123,7 @@ absl::StatusOr<std::vector<indexes::Neighbor>> MaybeAddIndexedContent(
           }
           break;
         }
+        case indexes::IndexerType::kSparse:
         case indexes::IndexerType::kText: {
           // Text indexes don't store retrievable raw values
           any_value_missing = true;
@@ -1154,6 +1151,7 @@ absl::StatusOr<std::vector<indexes::Neighbor>> MaybeAddIndexedContent(
     }
     if (any_value_missing) {
       neighbor.attribute_contents = std::nullopt;
+      neighbor.content_from_index = false;
     }
   }
   return results;
@@ -1170,7 +1168,8 @@ static absl::Status ForEachVectorRangePredicate(
 // VectorHNSW::SearchRange and VectorFlat::SearchRange). Otherwise the predicate
 // tree is evaluated per key over the entries fetched for it.
 absl::StatusOr<std::vector<indexes::Neighbor>> SearchVectorRangeQuery(
-    const SearchParameters &parameters, QueryContext &query_ctx) {
+    const SearchParameters &parameters, QueryContext &query_ctx)
+    ABSL_SHARED_LOCKS_REQUIRED(parameters.index_schema->GetTimeSlicedMutex()) {
   // The type check is not redundant with has_vector_range: a negated VR
   // query has has_vector_range == true but root->GetType() == kNegate.
   if (!parameters.inkeys.has_value() && parameters.has_vector_range &&
@@ -1853,18 +1852,220 @@ absl::StatusOr<std::vector<indexes::BorrowedNeighbor>> DoSearchNonVector(
   return borrowed;
 }
 
-absl::StatusOr<std::vector<indexes::Neighbor>> DoSearchVector(
-    const SearchParameters &parameters, SearchMode search_mode,
-    vmsdk::ReaderMutexLock &lock) {
-  VMSDK_ASSIGN_OR_RETURN(auto index, parameters.index_schema->GetIndex(
-                                         parameters.attribute_alias));
-  auto *vector_index = dynamic_cast<indexes::VectorBase *>(index.get());
-  if (index->GetIndexerType() != indexes::IndexerType::kHNSW &&
-      index->GetIndexerType() != indexes::IndexerType::kFlat) {
-    return absl::InvalidArgumentError(
-        absl::StrCat(parameters.attribute_alias, " is not a Vector index "));
+// Converts a pure vector arm's raw distances into the similarity that fusion
+// and the per-arm score alias both report.
+//
+// Every other arm carries a relevance score where higher is better (a text
+// arm's BM25 value), so this is what puts all arms on one footing: fusion can
+// then read Neighbor::score uniformly, LINEAR can sum the arms directly, and a
+// COMBINE FUNCTION expression sees the same number the user sees through
+// YIELD_SCORE_AS.
+//
+// The mapping depends on the metric, and these are the three Redis uses --
+// measured against the 8.4 query engine rather than derived, by reading the
+// distance FT.SEARCH reports for a document and the similarity the same
+// document's arm reports through FT.HYBRID:
+//
+//   L2      1 / (1 + d)   d >= 0, so this is in (0, 1]
+//   IP      (1 + d) / 2   d = 1 - dot, unbounded below, so this is unbounded
+//   COSINE  1 - d / 2     d in [0, 2], so this is in [0, 1]
+//
+// A single formula for all three was wrong in two ways. Inner-product
+// distances go well below -1 -- -499 for a document whose dot product with the
+// query is 500 -- which drove `1 / (1 + d)` through its pole and into the
+// guard, so the three best matches all reported 0 while the worst reported 1,
+// inverting the arm. And for cosine the two formulas agree at d of 0 and 1 but
+// not at 2, where opposed vectors should score 0 and scored 1/3.
+//
+// The guard is kept for L2, where a negative distance should not arise and a
+// pole is not worth risking on a float error.
+void ConvertVectorArmScoresToSimilarity(std::vector<indexes::Neighbor> &ns,
+                                        data_model::DistanceMetric metric) {
+  for (auto &n : ns) {
+    const double d = static_cast<double>(n.distance);
+    double similarity;
+    switch (metric) {
+      case data_model::DISTANCE_METRIC_IP:
+        similarity = (1.0 + d) / 2.0;
+        break;
+      case data_model::DISTANCE_METRIC_COSINE:
+        similarity = 1.0 - d / 2.0;
+        break;
+      default:
+        similarity = d > -1.0 ? 1.0 / (1.0 + d) : 0.0;
+        break;
+    }
+    n.score = static_cast<float>(similarity);
   }
+}
 
+namespace {
+class DenseKnnQuery final : public KnnQuery {
+ public:
+  explicit DenseKnnQuery(std::shared_ptr<indexes::VectorBase> index)
+      : index_(std::move(index)) {}
+
+  absl::Status Validate(SearchParameters &,
+                        absl::string_view blob) const override {
+    if (blob.size() != static_cast<size_t>(index_->GetVectorDataSize())) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("query vector blob size (", blob.size(),
+                       ") does not match index's expected size (",
+                       index_->GetVectorDataSize(), ")."));
+    }
+    return absl::OkStatus();
+  }
+  // Dense indexes consume the query blob directly.
+  absl::Status Decode(SearchParameters &) override { return absl::OkStatus(); }
+  bool PreferSmallerKey() const override { return false; }
+  bool IsFatal(const absl::Status &) const override { return false; }
+  void ToSimilarity(std::vector<indexes::Neighbor> &hits) const override {
+    ConvertVectorArmScoresToSimilarity(hits, index_->GetDistanceMetric());
+  }
+  absl::StatusOr<float> RecomputeDistance(
+      const AttributeDataType &type, const RecordsMap &records,
+      absl::string_view, absl::string_view query) const override {
+    return index_->RecomputeDistance(type, records, query);
+  }
+  absl::StatusOr<std::vector<indexes::Neighbor>> Search(
+      const SearchParameters &parameters,
+      vmsdk::ReaderMutexLock &lock) const override
+      ABSL_SHARED_LOCKS_REQUIRED(parameters.index_schema->GetTimeSlicedMutex());
+
+ private:
+  std::shared_ptr<indexes::VectorBase> index_;
+};
+
+class SparseKnnQuery final : public KnnQuery {
+ public:
+  explicit SparseKnnQuery(std::shared_ptr<indexes::Sparse> index)
+      : index_(std::move(index)) {}
+
+  absl::Status Validate(SearchParameters &params,
+                        absl::string_view blob) const override {
+    VMSDK_RETURN_IF_ERROR(indexes::Sparse::CheckQuerySize(
+        blob, params.parse_vars.knn_budget.sparse_bytes_left));
+    if (params.ef.has_value() || !params.parse_vars.ef_string.empty() ||
+        params.hybrid_policy != HybridPolicy::kAuto ||
+        !params.parse_vars.hybrid_policy_string.empty()) {
+      return absl::InvalidArgumentError(
+          "SPARSE does not support EF_RUNTIME or HYBRID_POLICY");
+    }
+    params.vector_score_only = true;
+    return absl::OkStatus();
+  }
+  // Validate before empty INKEYS can mask malformed input on a shard.
+  absl::Status Decode(SearchParameters &params) override {
+    VMSDK_ASSIGN_OR_RETURN(
+        entries_,
+        indexes::Sparse::Decode(params.query, &params.cancellation_token));
+    return absl::OkStatus();
+  }
+  bool PreferSmallerKey() const override { return true; }
+  // Missing or malformed documents drop out. Invalid queries and score
+  // overflow invalidate the ranking even when partial results are allowed.
+  bool IsFatal(const absl::Status &status) const override {
+    return absl::IsInvalidArgument(status);
+  }
+  void ToSimilarity(std::vector<indexes::Neighbor> &hits) const override {
+    for (auto &hit : hits) hit.score = -hit.distance;
+  }
+  absl::StatusOr<float> RecomputeDistance(const AttributeDataType &,
+                                          const RecordsMap &records,
+                                          absl::string_view identifier,
+                                          absl::string_view) const override {
+    auto it = records.find(identifier);
+    if (it == records.end() || !it->second.value) {
+      return absl::NotFoundError("Sparse field not found");
+    }
+    return indexes::Sparse::RecomputeDistance(
+        vmsdk::ToStringView(it->second.value.get()), entries_);
+  }
+  absl::StatusOr<std::vector<indexes::Neighbor>> Search(
+      const SearchParameters &parameters,
+      vmsdk::ReaderMutexLock &) const override
+      ABSL_SHARED_LOCKS_REQUIRED(parameters.index_schema->GetTimeSlicedMutex());
+
+ private:
+  std::shared_ptr<indexes::Sparse> index_;
+  std::vector<indexes::Sparse::Entry> entries_;
+};
+
+// Choose filtered candidates or postings without changing the ranking.
+absl::StatusOr<std::vector<indexes::Neighbor>> SparseKnnQuery::Search(
+    const SearchParameters &parameters, vmsdk::ReaderMutexLock &) const {
+  QueryContext query_ctx(*parameters.index_schema,
+                         indexes::scoring::GetScorer(parameters.scorer));
+  // Sparse postings establish vector overlap only. Text predicates must
+  // still be evaluated for each candidate, including children of an AND.
+  indexes::PrefilterEvaluator evaluator(
+      query_ctx, parameters.filter_parse_results.query_operations,
+      *parameters.index_schema, /*source_resolves_text=*/false);
+  auto filter = [&](const InternedStringPtr &key) -> bool {
+    if (parameters.inkeys && !parameters.inkeys->contains(key->Str())) {
+      return false;
+    }
+    auto *predicate = parameters.filter_parse_results.root_predicate.get();
+    return !predicate || evaluator.Evaluate(*predicate, key);
+  };
+  auto &cancellation = parameters.cancellation_token;
+  std::vector<InternedStringPtr> candidates;
+  bool use_prefilter = false;
+  auto *predicate = parameters.filter_parse_results.root_predicate.get();
+  const auto operations = parameters.filter_parse_results.query_operations;
+  // TAG prefixes and negations may walk the dictionary just to estimate
+  // the filter. Check them against matching postings instead.
+  const bool cheap_estimate =
+      !(operations & QueryOperations::kContainsTagPrefix) &&
+      !(operations & QueryOperations::kContainsNegate) &&
+      !(operations & QueryOperations::kContainsVectorRange);
+  if (predicate && cheap_estimate) {
+    std::queue<std::unique_ptr<indexes::EntriesFetcherBase>> fetchers;
+    auto estimate =
+        EvaluateFilterAsPrimary(parameters, predicate, fetchers, false);
+    VMSDK_ASSIGN_OR_RETURN(
+        use_prefilter,
+        index_->PreferPrefilter(entries_, estimate, &cancellation));
+    if (use_prefilter) {
+      EvaluatePrefilteredKeys(
+          parameters, fetchers,
+          [&](const InternedStringPtr &key, auto &) {
+            candidates.push_back(key);
+            return true;
+          },
+          estimate, false, query_ctx);
+    }
+  } else if (!predicate && parameters.inkeys) {
+    VMSDK_ASSIGN_OR_RETURN(
+        use_prefilter, index_->PreferPrefilter(
+                           entries_, parameters.inkeys->size(), &cancellation));
+    if (use_prefilter) {
+      candidates.reserve(parameters.inkeys->size());
+      for (const auto &key : *parameters.inkeys) {
+        if (cancellation.IsCancelled()) {
+          return absl::DeadlineExceededError("Sparse prefilter cancelled");
+        }
+        candidates.push_back(StringInternStore::Intern(key));
+      }
+    }
+  }
+  if (cancellation.IsCancelled()) {
+    return absl::DeadlineExceededError("Sparse prefilter cancelled");
+  }
+  if (use_prefilter) {
+    // The enumerator has already applied the complete predicate and INKEYS.
+    return index_->Search(
+        entries_, parameters.k, cancellation, [](const auto &) { return true; },
+        &candidates, parameters.enable_partial_results);
+  }
+  return index_->Search(entries_, parameters.k, cancellation, filter, nullptr,
+                        parameters.enable_partial_results);
+}
+
+// Run the dense index directly or prefilter its candidates.
+absl::StatusOr<std::vector<indexes::Neighbor>> DenseKnnQuery::Search(
+    const SearchParameters &parameters, vmsdk::ReaderMutexLock &lock) const {
+  auto *vector_index = index_.get();
   QueryContext query_ctx(*parameters.index_schema,
                          indexes::scoring::GetScorer(parameters.scorer));
   const bool has_filter =
@@ -1907,6 +2108,20 @@ absl::StatusOr<std::vector<indexes::Neighbor>> DoSearchVector(
       auto neighbors, PerformVectorSearch(vector_index, parameters, query_ctx));
   ApplyHybridTextScore(parameters, neighbors, query_ctx);
   return neighbors;
+}
+
+}  // namespace
+
+// Resolve the field once at the KNN boundary, including shard-local requests.
+std::shared_ptr<KnnQuery> KnnQuery::Create(
+    const std::shared_ptr<indexes::IndexBase> &index) {
+  if (auto dense = std::dynamic_pointer_cast<indexes::VectorBase>(index)) {
+    return std::make_shared<DenseKnnQuery>(std::move(dense));
+  }
+  if (auto sparse = std::dynamic_pointer_cast<indexes::Sparse>(index)) {
+    return std::make_shared<SparseKnnQuery>(std::move(sparse));
+  }
+  return nullptr;
 }
 
 // Check if no results should be returned based on query parameters.
@@ -2014,15 +2229,7 @@ void SearchResult::TrimResults(std::vector<T> &vec,
     // Content resolution later drops some neighbors, but drops preserve
     // relative order, so this ordering survives. Pure vector queries (no text
     // or tag predicate) fall through and keep their distance-ascending order.
-    std::stable_sort(
-        vec.begin(), vec.end(),
-        [](const indexes::Neighbor &a, const indexes::Neighbor &b) {
-          if (a.score != b.score) {
-            return a.score > b.score;
-          }
-          // Tie-break on key ascending for a deterministic order.
-          return a.external_id->Str() < b.external_id->Str();
-        });
+    std::stable_sort(vec.begin(), vec.end(), RanksBeforeByRelevance());
   }
   // In standalone mode, we can optimize by trimming from front first.
   // In cluster mode on remote searches on individual shards, we cannot trim
@@ -2055,6 +2262,16 @@ void SearchResult::TrimResults(std::vector<T> &vec,
 }
 
 // Determine the range of neighbors to serialize in the response.
+void SearchResult::ApplyOffset(const SearchParameters &parameters) {
+  if (is_offsetted) {
+    return;
+  }
+  const size_t start =
+      std::min(GetSerializationRange(parameters).start_index, neighbors.size());
+  neighbors.erase(neighbors.begin(), neighbors.begin() + start);
+  is_offsetted = true;
+}
+
 SerializationRange SearchResult::GetSerializationRange(
     const SearchParameters &parameters,
     std::optional<size_t> override_size) const {
@@ -2082,7 +2299,21 @@ SerializationRange SearchResult::GetSerializationRange(
   return {start_index, end_index};
 }
 
+// Executes one shard search, validating sparse input before empty-result
+// shortcuts and reusing the decoded query for planning and scoring.
 absl::Status Search(SearchParameters &parameters, SearchMode search_mode) {
+  if (parameters.IsVectorQuery()) {
+    if (!parameters.knn) {
+      VMSDK_ASSIGN_OR_RETURN(auto index, parameters.index_schema->GetIndex(
+                                             parameters.attribute_alias));
+      parameters.knn = KnnQuery::Create(index);
+      if (!parameters.knn) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            parameters.attribute_alias, " is not a Vector index "));
+      }
+    }
+    VMSDK_RETURN_IF_ERROR(parameters.knn->Decode(parameters));
+  }
   // Reject already-cancelled queries before acquiring the time-slice mutex.
   // Without this, expired queries that sat in the queue still acquire a reader
   // slot and waste mutex time before discovering they're cancelled deep in the
@@ -2135,7 +2366,7 @@ absl::Status Search(SearchParameters &parameters, SearchMode search_mode) {
     }
   } else {
     VMSDK_ASSIGN_OR_RETURN(auto neighbors,
-                           DoSearchVector(parameters, search_mode, lock));
+                           parameters.knn->Search(parameters, lock));
     VMSDK_ASSIGN_OR_RETURN(
         auto result, MaybeAddIndexedContent(std::move(neighbors), parameters));
     size_t total_count = result.size();
@@ -2172,18 +2403,10 @@ vmsdk::ShardedAtomic<uint64_t> *RemoteCPUTimeAccumulator(
 absl::Status SearchAsync(std::unique_ptr<SearchParameters> parameters,
                          vmsdk::ThreadPool *thread_pool,
                          SearchMode search_mode) {
-  // The parameters are parked in a holder shared between this frame and the
-  // scheduled task. ThreadPool::Schedule refuses -- and destroys -- the task
-  // once the pool is in stop mode; because the holder outlives the task, a
-  // refusal hands the parameters back here instead of dropping them (and the
-  // completion callback they carry) inside a task that never runs. On the
-  // accepted path the task moves them out of the holder on its single run, so
-  // they are owned in exactly one place at any time.
-  auto holder = std::make_shared<std::unique_ptr<SearchParameters>>(
-      std::move(parameters));
-  const bool scheduled = thread_pool->Schedule(
-      [holder, search_mode]() mutable {
-        std::unique_ptr<SearchParameters> parameters = std::move(*holder);
+  // ScheduleOrReturn hands a refused task back so it is freed here.
+  auto refused = vmsdk::ScheduleOrReturn(
+      *thread_pool,
+      [parameters = std::move(parameters), search_mode]() mutable {
         vmsdk::ScopedThreadCPUMonitor remote_cpu_monitor(
             RemoteCPUTimeAccumulator(search_mode));
         auto res = Search(*parameters, search_mode);
@@ -2206,13 +2429,9 @@ absl::Status SearchAsync(std::unique_ptr<SearchParameters> parameters,
         }
       },
       vmsdk::ThreadPool::Priority::kHigh);
-  if (!scheduled) {
-    // Reclaim and destroy the parameters here; the caller is told the search
-    // will never run so it can terminate whatever is waiting on it. Unavailable
-    // is deliberate: the only way Schedule refuses is a pool in stop mode, i.e.
-    // this node is shutting down, which the coordinator maps to gRPC
-    // UNAVAILABLE ("retry elsewhere") rather than a query defect.
-    parameters = std::move(*holder);
+  if (refused) {
+    // Refused: the pool is stopping (node shutdown), so the search won't run.
+    // Unavailable maps to gRPC UNAVAILABLE ("retry elsewhere"), not a defect.
     return absl::UnavailableError(kShuttingDownMsg);
   }
   return absl::OkStatus();
@@ -2548,8 +2767,8 @@ absl::Status query::SearchParameters::PreParseQueryString() {
         << "`. ";
     // Validate the index exists and is a vector index.
     VMSDK_ASSIGN_OR_RETURN(auto index, index_schema->GetIndex(attribute_alias));
-    if (index->GetIndexerType() != indexes::IndexerType::kHNSW &&
-        index->GetIndexerType() != indexes::IndexerType::kFlat) {
+    knn = KnnQuery::Create(index);
+    if (!knn) {
       return absl::InvalidArgumentError(absl::StrCat(
           "Index field `", attribute_alias, "` is not a Vector index "));
     }
@@ -2611,6 +2830,8 @@ absl::Status query::SearchParameters::PreParseQueryString() {
   return absl::OkStatus();
 }
 
+// Resolves query parameters and validates index-specific options. Sparse
+// payloads are size-checked before copying; cancellable decoding runs later.
 absl::Status PostParseVectorParameters(query::SearchParameters &parameters) {
   VMSDK_ASSIGN_OR_RETURN(
       auto k_string,
@@ -2618,21 +2839,11 @@ absl::Status PostParseVectorParameters(query::SearchParameters &parameters) {
   VMSDK_ASSIGN_OR_RETURN(parameters.k, vmsdk::To<unsigned>(k_string));
 
   VMSDK_ASSIGN_OR_RETURN(
-      parameters.query,
+      auto query_blob,
       SubstituteParam(parameters, parameters.parse_vars.query_vector_string));
 
-  VMSDK_ASSIGN_OR_RETURN(auto index, parameters.index_schema->GetIndex(
-                                         parameters.attribute_alias));
-  auto *vector_index = dynamic_cast<indexes::VectorBase *>(index.get());
-  CHECK(vector_index != nullptr);
-  if (parameters.query.size() !=
-      static_cast<size_t>(vector_index->GetVectorDataSize())) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("query vector blob size (", parameters.query.size(),
-                     ") does not match index's expected size (",
-                     vector_index->GetVectorDataSize(), ")."));
-  }
-
+  VMSDK_RETURN_IF_ERROR(parameters.knn->Validate(parameters, query_blob));
+  parameters.query = query_blob;
   if (!parameters.parse_vars.ef_string.empty()) {
     VMSDK_ASSIGN_OR_RETURN(
         auto ef_string,

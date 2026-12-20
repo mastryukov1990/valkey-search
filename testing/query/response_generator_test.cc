@@ -7,12 +7,14 @@
 
 #include "src/query/response_generator.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <deque>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -34,9 +36,11 @@
 #include "src/metrics.h"
 #include "src/query/predicate.h"
 #include "src/query/search.h"
+#include "src/utils/cancel.h"
 #include "src/utils/string_interning.h"
 #include "testing/common.h"
 #include "vmsdk/src/managed_pointers.h"
+#include "vmsdk/src/thread_pool.h"
 #include "vmsdk/src/time_sliced_mrmw_mutex.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
@@ -167,8 +171,9 @@ TEST_P(ResponseGeneratorTest, ProcessNeighborsForReply) {
           return std::move(returned_records_map);
         });
   }
-  ProcessNeighborsForReply(&fake_ctx, data_type, expected_neighbors, parameters,
-                           parameters.attribute_alias);
+  VMSDK_EXPECT_OK(ProcessNeighborsForReply(&fake_ctx, data_type,
+                                           expected_neighbors, parameters,
+                                           parameters.attribute_alias));
   EXPECT_EQ(expected_neighbors.size(), params.expected_neighbors.size());
   for (size_t i = 0; i < params.expected_neighbors.size(); ++i) {
     EXPECT_EQ(std::string(*expected_neighbors[i].external_id),
@@ -290,8 +295,8 @@ TEST_F(ResponseGeneratorTest, ProcessNeighborsForReplyContentLimits) {
         return many_fields_content;
       });
 
-  ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
-                           parameters.attribute_alias);
+  VMSDK_EXPECT_OK(ProcessNeighborsForReply(
+      &fake_ctx, data_type, neighbors, parameters, parameters.attribute_alias));
 
   // Verify that only the neighbor with small content remains
   // (both large content and many fields neighbors should be filtered out)
@@ -308,6 +313,136 @@ TEST_F(ResponseGeneratorTest, ProcessNeighborsForReplyContentLimits) {
   // Verify that the metric was incremented correctly
   // Should be incremented by 2: once for large content, once for many fields
   EXPECT_EQ(Metrics::GetStats().query_result_record_dropped_cnt, 2);
+}
+
+// Bounded content fan-out: with a head limit, only the head is fetched and
+// revalidated, a head result whose fetch fails is still removed, and the tail
+// is left in order without content -- never fetched, never removed.
+TEST_F(ResponseGeneratorTest, ProcessNeighborsForReplyHeadLimit) {
+  ValkeyModuleCtx fake_ctx;
+  EXPECT_CALL(*kMockValkeyModule, GetExpire(testing::_))
+      .WillRepeatedly(testing::Return(VALKEYMODULE_NO_EXPIRE));
+
+  std::vector<indexes::Neighbor> neighbors;
+  for (const char *key : {"head_ok", "head_gone", "tail_1", "tail_2"}) {
+    neighbors.push_back(indexes::Neighbor(StringInternStore::Intern(key), 0));
+  }
+
+  UnitTestSearchParameters parameters;
+  parameters.return_attributes.push_back(
+      {.identifier = vmsdk::MakeUniqueValkeyString("content"),
+       .alias = vmsdk::MakeUniqueValkeyString("content_alias")});
+  parameters.attribute_alias = "test_attribute";
+
+  MockAttributeDataType data_type;
+  EXPECT_CALL(data_type, ToProto()).WillRepeatedly([]() {
+    return data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH;
+  });
+  EXPECT_CALL(data_type,
+              FetchAllAttributes(&fake_ctx, testing::_, testing::_,
+                                 absl::string_view("head_ok"), testing::_))
+      .WillOnce([](auto &&...) -> absl::StatusOr<RecordsMap> {
+        RecordsMap content;
+        content.emplace(
+            "content", RecordsMapValue(vmsdk::MakeUniqueValkeyString("content"),
+                                       vmsdk::MakeUniqueValkeyString("v")));
+        return content;
+      });
+  EXPECT_CALL(data_type,
+              FetchAllAttributes(&fake_ctx, testing::_, testing::_,
+                                 absl::string_view("head_gone"), testing::_))
+      .WillOnce([](auto &&...) -> absl::StatusOr<RecordsMap> {
+        return absl::NotFoundError("gone");
+      });
+  EXPECT_CALL(data_type,
+              FetchAllAttributes(&fake_ctx, testing::_, testing::_,
+                                 absl::string_view("tail_1"), testing::_))
+      .Times(0);
+  EXPECT_CALL(data_type,
+              FetchAllAttributes(&fake_ctx, testing::_, testing::_,
+                                 absl::string_view("tail_2"), testing::_))
+      .Times(0);
+
+  VMSDK_EXPECT_OK(
+      ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
+                               parameters.attribute_alias, /*head_limit=*/2));
+
+  ASSERT_EQ(neighbors.size(), 3);
+  EXPECT_EQ(std::string(*neighbors[0].external_id), "head_ok");
+  ASSERT_TRUE(neighbors[0].attribute_contents.has_value());
+  EXPECT_EQ(ToStringMap(*neighbors[0].attribute_contents)["content"], "v");
+  EXPECT_EQ(std::string(*neighbors[1].external_id), "tail_1");
+  EXPECT_FALSE(neighbors[1].attribute_contents.has_value());
+  EXPECT_EQ(std::string(*neighbors[2].external_id), "tail_2");
+  EXPECT_FALSE(neighbors[2].attribute_contents.has_value());
+}
+
+// The head that gets content is what the coordinator keeps: a KNN query's
+// nearest, even when its search returned them ordered by relevance, as a
+// tag=>[KNN] query does; any other query's most relevant.
+TEST_F(ResponseGeneratorTest, RankHeadFirstPutsWhatTheCoordinatorKeepsFirst) {
+  // In relevance order, as a filtered KNN returns them; distance disagrees.
+  auto neighbors = [] {
+    std::vector<indexes::Neighbor> out;
+    for (auto [key, distance, score] :
+         std::vector<std::tuple<const char *, float, float>>{
+             {"far", 9, 5}, {"near", 1, 4}, {"mid", 5, 3}, {"nearest", 0, 2}}) {
+      out.push_back(
+          indexes::Neighbor(StringInternStore::Intern(key), distance));
+      out.back().score = score;
+    }
+    return out;
+  };
+  auto head_of = [](const std::vector<indexes::Neighbor> &ranked, size_t n) {
+    std::vector<std::string> keys;
+    for (size_t i = 0; i < n; ++i) {
+      keys.push_back(std::string(*ranked[i].external_id));
+    }
+    return keys;
+  };
+
+  UnitTestSearchParameters knn;
+  knn.attribute_alias = "vec";
+  auto ranked = neighbors();
+  RankHeadFirst(ranked, knn, 2);
+  EXPECT_THAT(head_of(ranked, 2), testing::ElementsAre("nearest", "near"));
+  EXPECT_EQ(ranked.size(), 4u);  // The tail stays, without content.
+
+  UnitTestSearchParameters text;
+  ranked = neighbors();
+  std::reverse(ranked.begin(), ranked.end());
+  RankHeadFirst(ranked, text, 2);
+  EXPECT_THAT(head_of(ranked, 2), testing::ElementsAre("far", "near"));
+}
+
+// A result past the head whose document changed since the search, or left the
+// index, joins the head, to be refreshed or dropped there as in the
+// single-round reply; an unchanged one stays behind, in order.
+TEST_F(ResponseGeneratorTest, MoveChangedIntoHeadTakesEveryChangedResult) {
+  UnitTestSearchParameters parameters;
+  parameters.index_schema = CreateIndexSchema("index").value();
+  std::vector<indexes::Neighbor> neighbors;
+  for (const char *key : {"head", "same_1", "rewritten", "same_2", "gone"}) {
+    neighbors.push_back(indexes::Neighbor(StringInternStore::Intern(key), 0));
+    neighbors.back().sequence_number = 0;
+  }
+  for (const char *key : {"head", "same_1", "same_2"}) {
+    parameters.index_schema->SetDbMutationSequenceNumber(
+        StringInternStore::Intern(key), 0);
+  }
+  parameters.index_schema->SetDbMutationSequenceNumber(
+      StringInternStore::Intern("rewritten"), 1);
+  // "gone" has no sequence number: the index no longer tracks it.
+
+  EXPECT_EQ(MoveChangedIntoHead(neighbors, parameters, /*head=*/1), 3u);
+  std::vector<std::string> keys;
+  for (const auto &neighbor : neighbors) {
+    keys.push_back(std::string(*neighbor.external_id));
+  }
+  EXPECT_THAT(keys, testing::ElementsAre("head", "rewritten", "gone", "same_1",
+                                         "same_2"));
+  // Nothing changed past the head: the head stays as it is.
+  EXPECT_EQ(MoveChangedIntoHead(neighbors, parameters, /*head=*/3), 3u);
 }
 
 // --- Score recompute on the main-thread content-fetch path ---
@@ -366,8 +501,8 @@ void RunSingleNeighborRecompute(
         return m;
       });
 
-  ProcessNeighborsForReply(fake_ctx, data_type, neighbors, parameters,
-                           vector_identifier);
+  VMSDK_EXPECT_OK(ProcessNeighborsForReply(fake_ctx, data_type, neighbors,
+                                           parameters, vector_identifier));
 }
 }  // namespace
 
@@ -418,6 +553,57 @@ TEST_F(ResponseGeneratorTest, VectorQueryIsNeverRelevanceRescored) {
   EXPECT_FLOAT_EQ(neighbors[0].score, 0.5f);
 }
 
+// Only stale local projections need a key lookup. A remote result has no
+// local sequence number and must survive the coordinator's reply pass.
+TEST_F(ResponseGeneratorTest, KnnReusesCurrentAndRemoteProjections) {
+  ValkeyModuleCtx ctx;
+  vmsdk::ThreadPool writers("projection-writer", 1);
+  UnitTestSearchParameters params;
+  params.index_schema = CreateIndexSchema("index", &ctx, &writers).value();
+  params.attribute_alias = "vec";
+  auto index = indexes::VectorFlat<float>::Create(
+      CreateFlatVectorIndexProto(4, data_model::DISTANCE_METRIC_L2, 10, 10),
+      "vec", data_model::AttributeDataType::ATTRIBUTE_DATA_TYPE_HASH, 0);
+  ASSERT_TRUE(index.ok());
+  params.knn = query::KnnQuery::Create(*index);
+  ASSERT_NE(params.knn, nullptr);
+  std::vector<indexes::Neighbor> hits;
+  auto local = StringInternStore::Intern("local");
+  params.index_schema->SetIndexMutationSequenceNumber(local, 1);
+  params.index_schema->SetDbMutationSequenceNumber(local, 1);
+  hits.emplace_back(local, 1.0f);
+  hits.back().attribute_contents.emplace();
+  hits.back().content_from_index = true;
+  hits.back().sequence_number = 1;
+  hits.emplace_back(StringInternStore::Intern("remote"), 2.0f);
+  hits.back().attribute_contents.emplace();
+  MockAttributeDataType type;
+  EXPECT_CALL(type, FetchAllAttributes(testing::_, testing::_, testing::_,
+                                       testing::_, testing::_))
+      .Times(0);
+  VMSDK_EXPECT_OK(ProcessNeighborsForReply(
+      &ctx, type, hits, params, std::make_optional<std::string>("vec")));
+  ASSERT_EQ(hits.size(), 2);
+
+  // A text mutation can arrive after the local responder finished and
+  // before the coordinator serializes the same projected hit. An expired
+  // query must not enter the unlocked text walk or discard the projection.
+  params.filter_parse_results.query_operations = QueryOperations::kContainsText;
+  params.index_schema->SetDbMutationSequenceNumber(local, 2);
+  for (int cancel_on : {1, 2}) {
+    // Cancel just before the wait or just after it succeeds.
+    int polls = 0;
+    params.cancellation_token =
+        cancel::MakeForTesting([&] { return ++polls == cancel_on; });
+    auto status = ProcessNeighborsForReply(
+        &ctx, type, hits, params, std::make_optional<std::string>("vec"));
+    EXPECT_TRUE(absl::IsDeadlineExceeded(status)) << status;
+    EXPECT_EQ(polls, cancel_on);
+    ASSERT_EQ(hits.size(), 2);
+    EXPECT_TRUE(hits[0].attribute_contents.has_value());
+  }
+}
+
 // The other half: with the vector index reachable, a mutated document's
 // distance IS refreshed against the vector it now holds, and the reply is put
 // back in order. The arithmetic across every storage type and metric is
@@ -449,6 +635,9 @@ TEST_F(ResponseGeneratorTest, VectorQueryDistanceRecomputedAndReordered) {
   ASSERT_TRUE(vector_index.ok());
   VMSDK_EXPECT_OK(
       parameters.index_schema->AddIndex("vec", "vec", vector_index.value()));
+  // This fixture enters the reply path directly, after KNN resolution.
+  parameters.knn = query::KnnQuery::Create(vector_index.value());
+  ASSERT_NE(parameters.knn, nullptr);
 
   // k1 carries the distance its old vector earned, which put it first.
   std::vector<indexes::Neighbor> neighbors;
@@ -482,8 +671,9 @@ TEST_F(ResponseGeneratorTest, VectorQueryDistanceRecomputedAndReordered) {
         return m;
       });
 
-  ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
-                           std::make_optional<std::string>("vec"));
+  VMSDK_EXPECT_OK(
+      ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
+                               std::make_optional<std::string>("vec")));
 
   ASSERT_EQ(neighbors.size(), 2);
   // k1 now sits at 81 and therefore last; k2 keeps the 4 it came in with.
@@ -535,6 +725,9 @@ TEST_F(ResponseGeneratorTest, VectorScoreOnlyArmRefreshesScoreWithDistance) {
   ASSERT_TRUE(vector_index.ok());
   VMSDK_EXPECT_OK(
       parameters.index_schema->AddIndex("vec", "vec", vector_index.value()));
+  // This fixture enters the reply path directly, after KNN resolution.
+  parameters.knn = query::KnnQuery::Create(vector_index.value());
+  ASSERT_NE(parameters.knn, nullptr);
 
   // As they arrive from the shard-side search: score == distance, because
   // ApplyHybridTextScore skips a vector_score_only arm.
@@ -569,8 +762,9 @@ TEST_F(ResponseGeneratorTest, VectorScoreOnlyArmRefreshesScoreWithDistance) {
         return m;
       });
 
-  ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
-                           std::make_optional<std::string>("vec"));
+  VMSDK_EXPECT_OK(
+      ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
+                               std::make_optional<std::string>("vec")));
 
   ASSERT_EQ(neighbors.size(), 2);
   // Re-sorted distance-ascending: k1 moved from 1 to 81.
@@ -669,8 +863,9 @@ void RunTextReplyPath(ValkeyModuleCtx *fake_ctx,
         return m;
       });
 
-  query::ProcessNeighborsForReply(fake_ctx, data_type, neighbors, parameters,
-                                  /*vector_identifier=*/std::nullopt);
+  VMSDK_EXPECT_OK(query::ProcessNeighborsForReply(
+      fake_ctx, data_type, neighbors, parameters,
+      /*vector_identifier=*/std::nullopt));
 }
 }  // namespace
 
@@ -771,8 +966,9 @@ TEST_F(ResponseGeneratorTest, MutatedTagDocumentFollowsRecord) {
                                  vmsdk::MakeUniqueValkeyString(record_color)));
           return m;
         });
-    query::ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
-                                    /*vector_identifier=*/std::nullopt);
+    VMSDK_EXPECT_OK(query::ProcessNeighborsForReply(
+        &fake_ctx, data_type, neighbors, parameters,
+        /*vector_identifier=*/std::nullopt));
     return neighbors;
   };
 
@@ -1332,8 +1528,8 @@ TEST_P(ResponseGeneratorDbParamTest, ProcessNeighborsForReplySelectsCorrectDB) {
         .WillOnce(testing::Return(VALKEYMODULE_OK));
   }
 
-  query::ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
-                                  parameters.attribute_alias);
+  VMSDK_EXPECT_OK(query::ProcessNeighborsForReply(
+      &fake_ctx, data_type, neighbors, parameters, parameters.attribute_alias));
 }
 
 TEST_P(ResponseGeneratorDbParamTest, ProcessNeighborsForReplyNoContent) {
@@ -1381,8 +1577,8 @@ TEST_P(ResponseGeneratorDbParamTest, ProcessNeighborsForReplyNoContent) {
         .WillOnce(testing::Return(VALKEYMODULE_OK));
   }
 
-  query::ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
-                                  parameters.attribute_alias);
+  VMSDK_EXPECT_OK(query::ProcessNeighborsForReply(
+      &fake_ctx, data_type, neighbors, parameters, parameters.attribute_alias));
   EXPECT_EQ(neighbors.size(), 1);
 }
 
@@ -1433,8 +1629,8 @@ TEST_F(ResponseGeneratorTest, SortByValueFiledForTheCoordinatorVersion) {
          .alias = vmsdk::MakeUniqueValkeyString("n")});
     std::vector<indexes::Neighbor> neighbors;
     neighbors.push_back(indexes::Neighbor(StringInternStore::Intern("k1"), 0));
-    ProcessNeighborsForReply(&fake_ctx, data_type, neighbors, parameters,
-                             std::nullopt);
+    VMSDK_EXPECT_OK(ProcessNeighborsForReply(&fake_ctx, data_type, neighbors,
+                                             parameters, std::nullopt));
     ASSERT_EQ(neighbors.size(), 1);
     std::unordered_map<std::string, std::string> expected{{"n", "1"}};
     expected.emplace(new_coordinator ? "a" : "s", "7");

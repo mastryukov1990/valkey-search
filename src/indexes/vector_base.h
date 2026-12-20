@@ -298,6 +298,9 @@ struct Neighbor {
   // yielded-distance field, sorting, and aggregate LOAD on this flag rather
   // than inspecting the float, which is unreliable under -ffast-math.
   bool has_vr_distance;
+  // Only a local projection read from the index can become stale before
+  // content resolution. Remote rows have already been checked on their shard.
+  bool content_from_index{false};
   std::optional<RecordsMap> attribute_contents;
   Neighbor()
       : distance(0.0f),
@@ -330,6 +333,7 @@ struct Neighbor {
         score(other.score),
         sequence_number(other.sequence_number),
         has_vr_distance(other.has_vr_distance),
+        content_from_index(other.content_from_index),
         attribute_contents(std::move(other.attribute_contents)) {}
   Neighbor &operator=(Neighbor &&other) noexcept {
     if (this != &other) {
@@ -338,6 +342,7 @@ struct Neighbor {
       score = other.score;
       sequence_number = other.sequence_number;
       has_vr_distance = other.has_vr_distance;
+      content_from_index = other.content_from_index;
       attribute_contents = std::move(other.attribute_contents);
     }
     return *this;
@@ -479,6 +484,13 @@ class VectorBase : public IndexBase {
       SupplementalContentChunkIter &&iter);
 
   uint32_t GetMutationWeight() const override;
+
+  bool NeedsMigration() const override ABSL_NO_THREAD_SAFETY_ANALYSIS {
+    return tracked_metadata_by_key_.NeedsMigration() ||
+           key_by_internal_id_.NeedsMigration();
+  }
+  void MigrateSome(size_t n) override
+      ABSL_LOCKS_EXCLUDED(key_to_metadata_mutex_);
 
   size_t GetTrackedKeyCount() const override
       ABSL_LOCKS_EXCLUDED(key_to_metadata_mutex_);
@@ -758,7 +770,7 @@ class VectorBase : public IndexBase {
   InternedStringPtr interned_attribute_identifier_;
   bool normalize_{false};
   data_model::AttributeDataType attribute_data_type_;
-  data_model::DistanceMetric distance_metric_;
+  data_model::DistanceMetric distance_metric_{};
   virtual float ComputeDistance(absl::string_view query,
                                 const VectorRecord &vector_record,
                                 float query_magnitude) const = 0;

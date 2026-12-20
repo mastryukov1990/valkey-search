@@ -731,6 +731,19 @@ class TestFtHybridBase(ValkeySearchTestCaseBase):
                 "PARAMS", "2", "q", self.Q,
             )
 
+    def test_params_odd_count_rejected(self):
+        client = self.server.get_new_client()
+        self.setup_index(client)
+        query = ("FT.HYBRID", self.INDEX, "SEARCH", "@title:hello",
+                 "VSIM", "@vec", "$q", "KNN", "2", "K", "5")
+        assert client.execute_command(*query, "PARAMS", "2", "q", self.Q)[0] == 10
+        for params in (["1", "q"],
+                       ["3", "q", self.Q, "x"],
+                       ["3", "q", self.Q, "LIMIT", "0", "1"]):
+            with pytest.raises(ResponseError,
+                               match=r"Parameter count must be an even number"):
+                client.execute_command(*query, "PARAMS", *params)
+
     # ---------------------------------------------------------------------
     # VSIM RANGE: parsed but not yet implemented.
     # ---------------------------------------------------------------------
@@ -904,20 +917,22 @@ class TestFtHybridBase(ValkeySearchTestCaseBase):
     # Required-clause + structural rejections.
     # ---------------------------------------------------------------------
 
-    def test_search_clause_required(self):
+    def test_single_vsim_arm_rejected(self):
+        """Fusion requires another retrieval arm beside a lone VSIM clause."""
         client = self.server.get_new_client()
         self.setup_index(client)
-        with pytest.raises(ResponseError, match=r"FT.HYBRID requires SEARCH"):
+        with pytest.raises(ResponseError, match=r"FT.HYBRID requires at least 2 arms"):
             client.execute_command(
                 "FT.HYBRID", self.INDEX,
                 "VSIM", "@vec", "$q", "KNN", "2", "K", "5",
                 "PARAMS", "2", "q", self.Q,
             )
 
-    def test_vsim_clause_required(self):
+    def test_single_search_arm_rejected(self):
+        """Fusion rejects a lone SEARCH clause before executing it."""
         client = self.server.get_new_client()
         self.setup_index(client)
-        with pytest.raises(ResponseError, match=r"FT.HYBRID requires VSIM"):
+        with pytest.raises(ResponseError, match=r"FT.HYBRID requires at least 2 arms"):
             client.execute_command(
                 "FT.HYBRID", self.INDEX,
                 "SEARCH", "@title:hello",
